@@ -59,7 +59,8 @@ function pickIssue(issues, parsed) {
 async function lookup(parsed) {
   if (!KEY) return null;
   // только Империя и СССР: у памятных после 1991 под одним номиналом и годом десятки разных монет
-  if (!parsed.ruler) return null;
+  // памятные рубли Империи (коронационный 1896) — поиск «1 rouble 1896» нашёл бы обычный
+  if (!parsed.ruler || parsed.commem) return null;
   const key = typeKey(parsed);
   if (!key) return null;
   const hit = await cached(key);
@@ -118,13 +119,31 @@ function fineFromType(t, metal) {
   return Math.round(weight * purity * 100) / 100;
 }
 
+// Страна Numista: поиск по тексту отдаёт монеты любых стран («2 kronor 1930» — Швеция и для Дании, и для Эстонии: 12 г серебра
+// вместо 6). До 27.12.2026 её не сверяли, и у 40 записей из 116 вес чужой. Страны нет в списке — вес не берём
+const ISSUER = {
+  'США': /united states/i, 'Канада': /canada/i, 'Германия': /german|bavaria|prussia|saxony|w[uü]rttemberg|baden/i, 'ГДР': /german democratic/i, 'Финляндия': /finland/i, 'Швеция': /sweden/i, 'Дания': /denmark/i,
+  'Норвегия': /norway/i, 'Эстония': /estonia/i, 'Латвия': /latvia/i, 'Литва': /lithuania/i, 'Польша': /poland/i, 'Чехословакия': /czechoslovakia/i, 'Чехия': /czech republic|czechia/i, 'Словакия': /^slovakia/i,
+  'Венгрия': /hungary/i, 'Австрия': /austria/i, 'Швейцария': /switzerland/i, 'Франция': /france/i, 'Бельгия': /belgium/i, 'Нидерланды': /^netherlands(?!.*(?:indies|antilles))/i, 'Нидерландская Индия': /netherlands east indies/i,
+  'Италия': /ital|sardinia|sicil|papal|lombard|tuscany|parma|naples/i, 'Ватикан': /vatican/i, 'Сан-Марино': /san marino/i, 'Испания': /spain/i, 'Мексика': /mexico/i, 'Куба': /cuba/i, 'Аргентина': /argentina/i,
+  'Чили': /chile/i, 'Уругвай': /uruguay/i, 'Филиппины': /philippines/i, 'Доминиканская Республика': /dominican/i, 'Гватемала': /guatemala/i, 'Турция': /turkey|t[uü]rkiye/i, 'Австралия': /australia/i,
+  'Новая Зеландия': /new zealand/i, 'Великобритания': /united kingdom/i, 'ЮАР': /south africa/i, 'Руанда': /rwanda/i, 'Кюрасао': /cura[cç]ao/i, 'Нидерландские Антилы': /netherlands antilles/i,
+  'Албания': /albania/i, 'Болгария': /bulgaria/i, 'Греция': /greece|crete/i, 'Кипр': /cyprus/i, 'Лихтенштейн': /liechtenstein/i, 'Люксембург': /luxembourg/i, 'Португалия': /portugal/i, 'Румыния': /romania/i,
+  'Сербия': /serbia/i, 'Югославия': /yugoslavia/i, 'Украина': /ukraine/i, 'Казахстан': /kazakhstan/i, 'Бразилия': /brazil/i, 'Венесуэла': /venezuela/i, 'Колумбия': /colombia/i, 'Панама': /panama/i, 'Перу': /^peru/i,
+  'Сальвадор': /el salvador/i, 'Эквадор': /ecuador/i, 'Боливия': /bolivia/i, 'Британская Индия': /india.*british|british.*india/i, 'Индия': /^india(?!.*(?:british|portuguese|french|danish))/i, 'Гонконг': /hong kong/i,
+  'Израиль': /israel/i, 'Иран': /^iran/i, 'Китай': /^china/i, 'Корея': /korea/i, 'Северная Корея': /north korea/i, 'Западная Сахара': /sahara/i, 'Ливан': /lebanon/i, 'Сирия': /syria/i, 'Макао': /maca[uo]/i, 'Малайя': /malaya/i, 'Монголия': /mongolia/i, 'Сингапур': /singapore/i,
+  'Стрейтс-Сетлментс': /straits settlements/i, 'Таиланд': /thailand|siam/i, 'Французский Индокитай': /french indochina/i, 'Цейлон': /ceylon/i, 'Шри-Ланка': /sri lanka|ceylon/i, 'Япония': /japan/i, 'Ангола': /angola/i,
+  'Британская Восточная Африка': /east africa(?!.*german)/i, 'Египет': /egypt/i, 'Либерия': /liberia/i, 'Марокко': /morocco/i, 'Мозамбик': /mozambique/i, 'Тунис': /tunisia/i, 'Эфиопия': /ethiopia/i,
+};
+const sameIssuer = (country, issuer) => Boolean(country && ISSUER[country] && ISSUER[country].test(String(issuer || '')));
+
 // Номинал и год → типы Numista этого года → вес × проба. Все кандидаты (не больше MAX_CANDIDATES) должны
 // совпасть в пределах 3%, иначе под номиналом разные монеты (унция и пол-унции) — null, решает следующий шаг.
 async function contentFor(parsed) {
   if (!KEY) return null;
   const w = parsed.world;
   const unit = w && UNIT_EN[w.unit];
-  if (!unit || !parsed.year) return null;
+  if (!unit || !parsed.year || !ISSUER[w.country]) return null;
   const q = `${w.value} ${unit}`;
   const search = await api('/types', { q, year: parsed.year, lang: 'en', count: 50, category: 'coin' });
   const types = (Array.isArray(search.types) ? search.types : [])
@@ -133,6 +152,10 @@ async function contentFor(parsed) {
   const found = [];
   for (const t of types) {
     const full = await api(`/types/${t.id}`, { lang: 'en' });
+    // поиск по тексту отдаёт и другие номиналы: на «2 zloty» 1925 — 5 Zlotys (25 г × 900 вместо 10 г × 750)
+    const nominal = full.value && Number(full.value.numeric_value);
+    if (nominal > 0 && Math.abs(nominal - w.value) > 1e-9) continue;
+    if (!sameIssuer(w.country, full.issuer && full.issuer.name)) continue;
     const comp = String((full.composition && (full.composition.text || full.composition)) || '');
     if (!(parsed.metal === 'gold' ? /gold/i : /silver|billon/i).test(comp)) continue; // тот же номинал в другом металле — не наш
     const fine = fineFromType(full, parsed.metal);
@@ -146,4 +169,4 @@ async function contentFor(parsed) {
   return { fineGrams: min, basis: `по Numista: ${f.issuer ? `${f.issuer}, ` : ''}${f.title}, ${purityBasis(f.weight, f.fine / f.weight)}` };
 }
 
-module.exports = { lookup, typeKey, pickIssue, contentFor, fineFromType, isConfigured: () => Boolean(KEY) };
+module.exports = { lookup, typeKey, pickIssue, contentFor, fineFromType, sameIssuer, isConfigured: () => Boolean(KEY) };

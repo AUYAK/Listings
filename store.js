@@ -8,7 +8,14 @@ const pool = new Pool({
   user: process.env.DB_USER,
   password: process.env.DB_PASSWORD,
   ssl: process.env.DB_SSL === 'true' ? { rejectUnauthorized: false } : false,
+  max: parseInt(process.env.DB_POOL_MAX || '5', 10), // сервер базы общий: «connection slots are reserved» при нехватке
+  idleTimeoutMillis: 30000,
+  keepAlive: true,
 });
+// Сервер базы рвёт простаивающее соединение (ECONNRESET, «Connection terminated unexpectedly») — без обработчика
+// это необработанное событие 'error' и падение всего процесса: pm2 перезапускал мониторы десятки раз, а на Windows
+// оставлял старые копии работать (двойные карточки). Пул сам откроет новое соединение при следующем запросе.
+pool.on('error', (err) => console.warn(`[DB] соединение с базой оборвалось: ${err.message} — переподключусь`));
 
 // Returns Set of known external_ids for a given monitor
 async function loadKnownIds(monitorKey) {

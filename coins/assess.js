@@ -6,6 +6,7 @@ const cmarket = require('./market');
 const numista = require('./numista');
 const { metalValueLive } = require('./metal');
 const { resolveContent, needsLookup } = require('./content');
+const { refreshParsed } = require('./parse');
 
 const ROWS_TTL_MS = 5 * 60e3;
 let rowsCache = { at: 0, rows: [] };
@@ -20,6 +21,9 @@ async function coinRows() {
 // bargainPct — свой порог выгоды в процентах (по умолчанию COINS_BARGAIN_PCT);
 // title/description — текст лота: по нему ищется вес драгметалла, если таблиц и веса в тексте нет (coins/content.js)
 async function assessCoin({ parsed, price = null, excludeId = null, fixedPrice = false, title = null, description = null, bargainPct = undefined }) {
+  // разбор из базы («Мои монеты», ответ на старую карточку) мог быть сохранён до новых полей — дополняем по заголовку,
+  // как продажи (иначе у лота нет темы памятной монеты, а у продаж есть, и они считаются разными монетами)
+  if (title) refreshParsed(parsed, title);
   if (title && needsLookup(parsed)) {
     const c = await resolveContent(parsed, title, description || '').catch((err) => { console.warn(`[Вес] ${err.message}`); return null; });
     if (c) parsed = { ...parsed, content: c };

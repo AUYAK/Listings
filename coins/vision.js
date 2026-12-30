@@ -179,6 +179,63 @@ async function checkMintLetter(images, hint = '') {
   return { result, model: r.model, usage: r.usage, costUsd: costOf(r.model, r.usage) };
 }
 
+// ---- Вид монеты по фото для карточки (coins/look.js): насколько лучше или хуже типичного экземпляра ----
+// Пилот 15.12.2026 (50 проданных монет, Haiku/Sonnet/Opus 5.5): привлекательность 1–10 объясняет цену продажи
+// (к медиане типа) лучше заявленного состояния и слов продавца, ρ 0,49 / 0,56 / 0,60; Opus осторожнее всех на плохих
+// фото (одна сторона дважды, мелко). Только информация в карточке: на отбор лотов и ставки не влияет.
+// С 21.12.2026 по умолчанию Sonnet: вдвое дешевле Opus при близкой связи с ценой (0,56 против 0,60).
+const LOOK_MODEL = process.env.COINS_LOOK_MODEL || 'claude-sonnet-5-5';
+const LOOK_PHOTOS = 4; // лист 2×2: первые два фото и два из остальных (coins/look.js pickPhotos)
+const LOOK_SYSTEM = `Ты опытный нумизмат. Тебе показывают фото одной монеты с аукциона ay.by (Беларусь): обычно обе
+стороны, бывают гурт и весы. Задача — оценить по фото, как монету увидит покупатель, и насколько она лучше или хуже
+типичного экземпляра этого типа, который обычно продаётся на таком аукционе (чаще всего ходившие монеты VF–XF).
+
+Шкала состояния (по износу, а не по блеску): G — рисунок контуром, легенда частично стёрта; VG — ободок отделён,
+легенда читается слабо, мелких деталей нет; F — крупные детали на месте, мелкие стёрты, высокие точки плоские;
+VF — мелкие детали видны на большей части рисунка, износ высоких точек заметен; XF — лёгкий износ только на самых
+высоких точках, местами остатки штемпельного блеска; AU — следы обращения едва заметны, блеск почти полный;
+UNC — износа нет. Не тяни к середине шкалы. Если по фото не судить — unknown.
+
+Поля ответа:
+- photo_ok: можно ли по этим снимкам уверенно судить о состоянии (видны обе стороны, резкость, размер монеты в кадре, свет);
+- grade: одна самая вероятная ступень;
+- luster: остатки штемпельного блеска — none (нет), partial (местами), full (почти полный), unknown;
+- problems: заметные дефекты из списка (пусто, если нет). Чистку не оценивай: по фото её не отличить от света;
+- eye_appeal: от 1 до 10 — насколько монета понравится покупателю по сравнению с типичным экземпляром этого типа;
+  5 — типичный, 7–8 — заметно лучше (чёткая, без следов, с блеском или красивой патиной), 9–10 — исключительная,
+  3 и ниже — заметно хуже (сильный износ для типа, дефекты, грязь, пятна);
+- category: problem — хуже типичного (дефекты, сильный износ), typical — обычный экземпляр, premium — заметно лучше
+  типичного, за такую покупатели заплатят больше обычного;
+- note: одно короткое предложение по-русски — главное, что видно на фото.`;
+const LOOK_SCHEMA = {
+  type: 'object', additionalProperties: false,
+  required: ['photo_ok', 'grade', 'luster', 'problems', 'eye_appeal', 'category', 'note'],
+  properties: {
+    photo_ok: { type: 'boolean' },
+    grade: { type: 'string', enum: ['G', 'VG', 'F', 'VF', 'XF', 'AU', 'UNC', 'unknown'] },
+    luster: { type: 'string', enum: ['none', 'partial', 'full', 'unknown'] },
+    problems: { type: 'array', items: { type: 'string', enum: ['scratches', 'rim_knocks', 'dents', 'corrosion', 'dark_spots', 'heavy_wear', 'bent', 'holed_or_soldered', 'weak_strike', 'other'] } },
+    eye_appeal: { type: 'integer' },
+    category: { type: 'string', enum: ['problem', 'typical', 'premium'] },
+    note: { type: 'string' },
+  },
+};
+
+// images — фото лота; label — монета без слов продавца («1 рубль 1924, СССР»). Возвращает { result, model, usage, costUsd }
+async function appraiseLook(images, label) {
+  if (!enabled()) throw new Error('нет ключа модели в .env (ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN или OPENAI_API_KEY)');
+  const prepared = await toSheets(images.slice(0, LOOK_PHOTOS)).catch(() => ({ images: images.slice(0, LOOK_PHOTOS), sheets: false }));
+  const hintText = `Монета: ${label}. ${prepared.sheets ? 'Фото склеены в лист: каждая клетка — отдельный снимок. ' : ''}Оцени по фото.`;
+  const opts = { system: `${LOOK_SYSTEM}\n${JSON.stringify(LOOK_SCHEMA)}`, schema: LOOK_SCHEMA, name: 'coin_look', ...(PROVIDER === 'anthropic' ? { model: LOOK_MODEL } : {}) };
+  const r = PROVIDER === 'openai' ? await callOpenAI(prepared.images, hintText, opts) : await callAnthropic(prepared.images, hintText, opts);
+  const t = String(r.text || '');
+  let result = null;
+  try { result = JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1)); } catch { /* ниже */ }
+  if (!result || !Number.isFinite(result.eye_appeal) || !LOOK_SCHEMA.properties.category.enum.includes(result.category)) throw new Error(`модель ответила не по формату: ${t.slice(0, 120)}`);
+  result.eye_appeal = Math.min(10, Math.max(1, Math.round(result.eye_appeal)));
+  return { result, model: r.model, usage: r.usage, costUsd: costOf(r.model, r.usage) };
+}
+
 // ---- Вес драгметалла по тексту лота (coins/content.js, последний шаг после нашей базы и Numista) ----
 // Без фото, глубина рассуждения low: справочный вопрос «сколько чистого серебра/золота в этой монете»
 const CONTENT_SYSTEM = `Ты нумизматический справочник. По заголовку лота (и описанию, если есть) определи монету
@@ -218,6 +275,176 @@ async function askContent(title, description = '') {
   let result = null;
   try { result = JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1)); } catch { /* ниже */ }
   if (!result || typeof result.known !== 'boolean') throw new Error(`модель ответила не по формату: ${t.slice(0, 120)}`);
+  return { result, model: r.model, usage: r.usage, costUsd: costOf(r.model, r.usage) };
+}
+
+// ---- Справочник типов монет (coins/types.js): из какого металла чеканили монеты с такими страной, номиналом и годом ----
+// Один вопрос на ключ, ответ хранится в listings.coin_type_metals. Opus с размышлением: на проверке 22.12.2026 (263 ключа из
+// нашей базы, где металл выбрал продавец) он ошибся один раз («never» у 5 марок ФРГ 1979) и в 8–20% ответил «не знаю»;
+// Sonnet без размышления назвал недрагоценными британский флорин 1943 и австралийские 6 пенсов 1955. ≈ $0,004 за ключ.
+const TYPE_MODEL = process.env.COINS_TYPE_MODEL || 'claude-opus-5-5';
+const TYPE_SYSTEM = `Ты нумизматический справочник (каталоги Krause и Numista). Тебе дают пронумерованный список типов монет: страна,
+номинал и год. Их выделил из заголовков лотов аукциона монет наш разбор. Для каждой строки ответь, из какого
+металла чеканили монеты с такими страной, номиналом и годом. По ответу программа решает, смотреть ли лот, в заголовке
+которого металл не назван.
+
+Страна записана по-русски и без уточнения государства: «Германия» — это и Империя, и Веймарская республика, и ФРГ
+(ГДР приходит отдельной страной); «Россия» — Империя, РСФСР, СССР и РФ. Учитывай все государства, которые в этот год
+выпускали такой номинал под этим названием. Номинал «0.5 доллар» — полдоллара (50 центов), «0.25 доллар» — четверть.
+
+Драгоценная монета — серебро пробы 300 и выше или золото. Серебро ниже 300 (биллон, мексиканское 100) — недрагоценная.
+
+verdict:
+- never — драгоценных монет с этими страной, номиналом и годом не было: ни ходячих, ни памятных, ни коллекционных;
+- always — все монеты с этими страной, номиналом и годом драгоценные;
+- mixed — были и драгоценные, и недрагоценные (ходячая из никеля и памятная из серебра; обычный выпуск и серебряный
+  пруф для наборов);
+- unknown — не знаешь такой монеты или не уверен в её металле. Не угадывай: ошибочное never прячет от нас серебро,
+  ошибочное always шлёт ложный сигнал.
+
+precious — драгоценные варианты (для never и unknown — пустой список), не больше четырёх самых частых:
+- metal: silver или gold; fineness — проба (925); weight_g — вес монеты в граммах; diameter_mm — диаметр;
+  числа ставь, только если помнишь, иначе 0;
+- mark — по чему вариант узнать, по-русски и коротко, до 60 знаков: сюжет или название выпуска («Трон Сената»,
+  «100 лет Арктическим территориям»), либо «пруф, тот же рисунок»;
+- same_design — true, если драгоценный вариант по рисунку не отличается от недрагоценного (разница только в металле,
+  весе, диаметре или пруф-исполнении); для always — false.
+base_mark — для mixed: металл и рисунок недрагоценного варианта, коротко, до 60 знаков; иначе пустая строка.
+base_weight_g и base_diameter_mm — вес и диаметр недрагоценного варианта, если помнишь; иначе 0.
+Ответ — один JSON-объект по схеме: по одному элементу на каждую строку, n — её номер.`;
+const TYPE_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['items'],
+  properties: { items: { type: 'array', items: {
+    type: 'object', additionalProperties: false, required: ['n', 'verdict', 'precious', 'base_mark', 'base_weight_g', 'base_diameter_mm'],
+    properties: {
+      n: { type: 'integer' },
+      verdict: { type: 'string', enum: ['never', 'always', 'mixed', 'unknown'] },
+      precious: { type: 'array', items: {
+        type: 'object', additionalProperties: false, required: ['metal', 'fineness', 'weight_g', 'diameter_mm', 'mark', 'same_design'],
+        properties: { metal: { type: 'string', enum: ['silver', 'gold'] }, fineness: { type: 'number' }, weight_g: { type: 'number' }, diameter_mm: { type: 'number' }, mark: { type: 'string' }, same_design: { type: 'boolean' } },
+      } },
+      base_mark: { type: 'string' },
+      base_weight_g: { type: 'number' },
+      base_diameter_mm: { type: 'number' },
+    },
+  } } },
+};
+const TYPE_VERDICTS = TYPE_SCHEMA.properties.items.items.properties.verdict.enum;
+
+// keys — [{ country, unit, value, year }], до десятка за вопрос. Возвращает { items: [ответ или null по порядку keys], model, usage, costUsd }
+async function askTypes(keys) {
+  if (!enabled() || PROVIDER !== 'anthropic') return null;
+  const text = keys.map((k, i) => `${i + 1}. ${k.country}, ${k.value} ${k.unit}, ${k.year}`).join('\n');
+  const r = await callAnthropic([], text, { system: TYPE_SYSTEM, schema: TYPE_SCHEMA, model: TYPE_MODEL, effort: 'medium', fallback: false, thinking: true });
+  const t = String(r.text || '');
+  let parsed = null;
+  try { parsed = JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1)); } catch { /* ниже */ }
+  if (!parsed || !Array.isArray(parsed.items)) throw new Error(`модель ответила не по формату: ${t.slice(0, 120)}`);
+  const items = keys.map(() => null);
+  for (const it of parsed.items) {
+    const i = it.n - 1;
+    if (!Number.isInteger(i) || i < 0 || i >= keys.length || !TYPE_VERDICTS.includes(it.verdict) || !Array.isArray(it.precious)) continue;
+    items[i] = { verdict: it.verdict, precious: it.precious.slice(0, 4), base: { mark: it.base_mark || '', weight_g: it.base_weight_g || 0, diameter_mm: it.base_diameter_mm || 0 } };
+  }
+  return { items, model: r.model, usage: r.usage, costUsd: costOf(r.model, r.usage) };
+}
+
+// ---- Какой вариант монеты на фото (coins/types.js): продавец металл не назвал, справочник знает несколько вариантов ----
+// Вопрос закрытый: выбрать из списка справочника. Заголовок лота модель видит — сюжет в нём часто назван.
+const VARIANT_MODEL = process.env.COINS_TYPE_PHOTO_MODEL || 'claude-sonnet-5-5';
+const VARIANT_SYSTEM = `Ты нумизмат. Тебе показывают фото одной монеты с аукциона (обычно две стороны) и заголовок лота. По справочнику
+монеты с такими страной, номиналом и годом выпускались в нескольких вариантах — они перечислены в сообщении. Определи
+по фото, какой это вариант. Смотри на рисунок и надписи, на цвет металла и на кружок (у биметалла кольцо и центр разного
+цвета). Заголовку верь меньше, чем фото.
+variant: номер драгоценного варианта из списка; 0 — на фото другая монета: недрагоценный вариант или рисунок, которого в
+списке нет; -1 — по фото не определить (нет нужной стороны, слишком мелко).
+metal: из чего чеканили именно ту монету, которую ты видишь: silver, gold, base (недрагоценная) или unknown. Список бывает
+неполным и с ошибками, год и номинал в заголовке тоже: прочитай их на монете. Если темы нет в списке, но ты знаешь, что
+такую монету чеканили из серебра, ответь variant 0 и metal silver. Если вариант в списке назван серебряным, а ты знаешь,
+что эта монета из никеля или мельхиора, ответь metal base. По одному цвету серебро от никеля не отличить: если не знаешь
+монету, ставь unknown.
+weight_g и fineness: вес в граммах и проба (625, 900) этой монеты, если знаешь точно, иначе 0.
+confidence: high, medium или low. seen: что на фото, коротко по-русски.`;
+const VARIANT_SCHEMA = { type: 'object', additionalProperties: false, required: ['variant', 'metal', 'weight_g', 'fineness', 'confidence', 'seen'],
+  properties: { variant: { type: 'integer' }, metal: { type: 'string', enum: ['silver', 'gold', 'base', 'unknown'] }, weight_g: { type: 'number' }, fineness: { type: 'number' }, confidence: { type: 'string', enum: ['high', 'medium', 'low'] }, seen: { type: 'string' } } };
+
+// images — фото лота; question — ключ и варианты текстом (coins/types.js variantQuestion). { result, model, usage, costUsd }
+async function pickVariant(images, question) {
+  if (!enabled() || PROVIDER !== 'anthropic') return null;
+  const r = await callAnthropic(images.slice(0, 2), question, { system: VARIANT_SYSTEM, schema: VARIANT_SCHEMA, model: VARIANT_MODEL, effort: 'low', fallback: false });
+  const t = String(r.text || '');
+  let result = null;
+  try { result = JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1)); } catch { /* ниже */ }
+  if (!result || !Number.isInteger(result.variant)) throw new Error(`модель ответила не по формату: ${t.slice(0, 120)}`);
+  return { result, model: r.model, usage: r.usage, costUsd: costOf(r.model, r.usage) };
+}
+
+// ---- Какая монета на фото (coins/types.js): в заголовке нет страны, номинала или года, а в справочнике подходят несколько ----
+const COIN_SYSTEM = `Ты нумизмат. Тебе показывают фото одной монеты с аукциона (обычно две стороны), заголовок лота и то, что из него понял
+разбор. Чего-то в заголовке не хватает: страны, номинала или года. Прочитай их на монете. Список из справочника неполный: если
+монета другая, называй ту, что видишь. Заголовку верь меньше, чем фото.
+country: страна по-русски, коротко: Германия (Империя, Веймар, Рейх и ФРГ), ГДР, Россия, США, Великобритания, Япония; у владений и
+колоний их имя (Британская Индия, Ньюфаундленд).
+unit: денежная единица одним русским словом в именительном падеже единственного числа (марка, доллар, цент, франк, сен, рубль); value: число.
+year: год на монете от Рождества Христова (японские, арабские и другие эры переведи); 0, если не виден и не следует из рисунка.
+metal: из чего чеканили именно эту монету: silver, gold, base (недрагоценная) или unknown. По одному цвету серебро от никеля не
+отличить: если не знаешь монету, ставь unknown. weight_g и fineness: вес в граммах и проба (625, 900), если знаешь точно, иначе 0.
+confidence: high, medium или low (low, если страну, номинал или год пришлось угадывать). seen: что на фото, коротко по-русски.`;
+const COIN_SCHEMA = { type: 'object', additionalProperties: false, required: ['country', 'unit', 'value', 'year', 'metal', 'weight_g', 'fineness', 'confidence', 'seen'],
+  properties: { country: { type: 'string' }, unit: { type: 'string' }, value: { type: 'number' }, year: { type: 'integer' }, metal: { type: 'string', enum: ['silver', 'gold', 'base', 'unknown'] },
+    weight_g: { type: 'number' }, fineness: { type: 'number' }, confidence: { type: 'string', enum: ['high', 'medium', 'low'] }, seen: { type: 'string' } } };
+async function identifyCoin(images, question) {
+  if (!enabled() || PROVIDER !== 'anthropic') return null;
+  const r = await callAnthropic(images.slice(0, 2), question, { system: COIN_SYSTEM, schema: COIN_SCHEMA, model: VARIANT_MODEL, effort: 'low', fallback: false });
+  const t = String(r.text || '');
+  let result = null;
+  try { result = JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1)); } catch { /* ниже */ }
+  if (!result || typeof result.country !== 'string') throw new Error(`модель ответила не по формату: ${t.slice(0, 120)}`);
+  return { result, model: r.model, usage: r.usage, costUsd: costOf(r.model, r.usage) };
+}
+
+// ---- Текст объявления «Моих монет» (coins/stock.js собирает из полей текст в формате объявлений Kufar) ----
+const LISTING_SYSTEM = `Ты пишешь объявление о продаже одной монеты на Kufar и ay.by (Беларусь), по-русски. Дано: заголовок лота,
+где монету купили (рекламу и слова продавца о состоянии не повторяй), разбор заголовка, вес металла по нашей базе и фото.
+Поля ответа:
+- title: название до 50 знаков: номинал, год, страна или земля, правитель или тема; у серебра в конце «, серебро», у
+  золота «, золото». Примеры: «5 марок 1913 Пруссия Вильгельм II мундир, серебро», «5 марок 1967 ФРГ братья Гумбольдт, серебро»;
+- story: 2–4 предложения: что за монета, при ком или к какому событию выпущена, интересный исторический факт;
+- sides: 1–2 предложения: что изображено на аверсе и реверсе, с надписями латиницей, если знаешь их точно; надпись на
+  гурте, если она есть и ты её знаешь;
+- nominal: номинал, страна (земля), год и «памятная» у памятных: «5 марок, ФРГ, 1967 год, памятная»;
+- metal: «серебро 625 пробы»; weight: «11,2 г, чистого серебра 7 г»; diameter: «29 мм»;
+- mint: монетный двор с буквой: «Штутгарт (F)», только если буква есть в заголовке или видна на фото, либо монету этого
+  года чеканил один двор; иначе пустая строка;
+- gift_topic: продолжение фразы «подарок любителю …» в родительном падеже: «истории Германии», «истории науки», «Канады»;
+- tags: 15–25 тегов именно про эту монету: номинал по-русски и на языке монеты, страна по-русски и латиницей, правитель или
+  герои по-русски и латиницей, тема, «монета 1967» и «1967» (свой год), «старинная монета» у монет до 1945 года. Общие теги
+  (монета, серебро, нумизматика, подарок) не нужны — их добавит программа.
+Только проверенные факты: не выдумывай тиражи, даты и надписи; не уверен — пропусти или оставь поле пустым. Не пиши о
+состоянии, блеске, сохранности, редкости, цене и доставке. Не упоминай девиз GOTT MIT UNS и вообще ничего, что связано с
+нацистской Германией (свастика, рейхсмарки 1933–1945 годов): в Беларуси это могут счесть нацистской символикой. Не
+используй длинное и короткое тире: перестрой фразу или поставь запятую. Без эмодзи. Ответ — один JSON-объект без
+пояснений и без обёртки \`\`\`, строго по схеме:`;
+const LISTING_FIELDS = ['title', 'story', 'sides', 'nominal', 'metal', 'weight', 'diameter', 'mint', 'gift_topic'];
+const LISTING_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: [...LISTING_FIELDS, 'tags'],
+  properties: { ...Object.fromEntries(LISTING_FIELDS.map((f) => [f, { type: 'string' }])), tags: { type: 'array', items: { type: 'string' } } },
+};
+// Opus: ≈ 3 цента за текст с двумя фото, пишется один раз на монету. Sonnet (19.12.2026) вдвое дешевле, но путал
+// надписи («KÖNIG VON PREUSSEN» вместо «KÖNIG V. PREUSSEN») и пропускал диаметр
+const LISTING_MODEL = process.env.COINS_LISTING_MODEL || (PROVIDER === 'openai' ? MODEL : 'claude-opus-5-5');
+
+// images — до двух фото монеты (можно без фото), hint — заголовок лота, разбор и металл. { result, model, usage, costUsd }
+async function writeListing(images, hint) {
+  if (!enabled()) throw new Error('нет ключа модели в .env (ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN или OPENAI_API_KEY)');
+  const opts = { system: `${LISTING_SYSTEM}\n${JSON.stringify(LISTING_SCHEMA)}`, schema: LISTING_SCHEMA, name: 'coin_listing', model: LISTING_MODEL, effort: 'low', fallback: false };
+  const r = PROVIDER === 'openai' ? await callOpenAI(images, hint, opts) : await callAnthropic(images, hint, opts);
+  const t = String(r.text || '');
+  let result = null;
+  try { result = JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1)); } catch { /* ниже */ }
+  if (!result || !result.title || !result.story || !Array.isArray(result.tags)) throw new Error(`модель ответила не по формату: ${t.slice(0, 120)}`);
   return { result, model: r.model, usage: r.usage, costUsd: costOf(r.model, r.usage) };
 }
 
@@ -294,7 +521,7 @@ async function callOpenAI(images, hintText, { system = SYSTEM_FULL, schema = SCH
   return { text: choice.message.content, model: data.model || model, usage: { input_tokens: u.prompt_tokens || 0, output_tokens: u.completion_tokens || 0 } };
 }
 
-async function callAnthropic(images, hintText, { system = SYSTEM_FULL, schema = SCHEMA, model = MODEL, effort = EFFORT, fallback = USE_FALLBACK } = {}) {
+async function callAnthropic(images, hintText, { system = SYSTEM_FULL, schema = SCHEMA, model = MODEL, effort = EFFORT, fallback = USE_FALLBACK, thinking = false } = {}) {
   const content = [
     ...images.map((img) => ({ type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.data } })),
     { type: 'text', text: hintText },
@@ -304,6 +531,7 @@ async function callAnthropic(images, hintText, { system = SYSTEM_FULL, schema = 
     max_tokens: 16000,
     system,
     output_config: { effort, format: { type: 'json_schema', schema } },
+    ...(thinking ? { thinking: { type: 'adaptive' } } : {}),
     messages: [{ role: 'user', content }],
   };
   const response = fallback
@@ -453,4 +681,4 @@ function formatLotRegrade({ result, model, usage, costUsd }, { lot, declared = n
   return text.length <= 4000 ? [text] : [text.slice(0, 3990) + '…'];
 }
 
-module.exports = { enabled, gradePhotos, checkMintLetter, askContent, formatLetterCheck, parseResult, toSheets, parsedFromVision, captionPrice, offerFor, formatReport, lotHint, formatLotRegrade, costOf, SCHEMA, MODEL, PROVIDER, MAX_PHOTOS };
+module.exports = { enabled, gradePhotos, checkMintLetter, appraiseLook, LOOK_PHOTOS, askContent, askTypes, pickVariant, identifyCoin, writeListing, formatLetterCheck, parseResult, toSheets, parsedFromVision, captionPrice, offerFor, formatReport, lotHint, formatLotRegrade, costOf, SCHEMA, MODEL, PROVIDER, MAX_PHOTOS };

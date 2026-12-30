@@ -62,10 +62,11 @@ async function readLotState(page) {
     // минимальная ставка: data-min поля суммы (#lot-input), запасной вариант — текст «Минимальная цена N бел. руб.»
     const lotInput = document.querySelector('#lot-input, .b-lot-control input[name="cost"]');
     out.minText = (lotInput && lotInput.getAttribute('data-min')) || (body.match(/Минимальная цена\s*([\d\s.,]+)\s*бел/) || [null, null])[1];
-    out.reserveNotMet = /Минимальная цена не пройдена/.test(body); // резерв продавца не достигнут
+    // резерв продавца не достигнут; у закончившегося лота — «Завершен неудачно. Минимальная цена не была преодолена»
+    out.reserveNotMet = /Минимальная цена не (?:пройдена|была преодолена)|Заверш[её]н неудачно/.test(body);
     out.hasBidButton = /Сделать ставку/.test(out.controlText);
     out.soldText = (body.match(/Лот продан за\s*[\d\s.,]+\s*бел\.?\s*руб\.?[^.]{0,120}/) || [null])[0];
-    out.unsoldText = (body.match(/(?:Лот не продан|Торги завершены без ставок|Лот снят с торгов|Лот отменён|Лот отменен)[^.]{0,60}/) || [null])[0];
+    out.unsoldText = (body.match(/(?:Лот не продан|Торги завершены без ставок|(?:Лот снят|Снят) с торгов|Лот отменён|Лот отменен|Заверш[её]н неудачно)[^.]{0,60}/) || [null])[0];
     out.winner = (body.match(/победитель\s+([^\s.,]+)/i) || [null, null])[1];
     const bidBtn = document.querySelector('.lot-rates-modal-btn');
     out.bidsText = text(bidBtn);
@@ -93,11 +94,17 @@ async function readLotState(page) {
   };
 }
 
+// readAt — момент ДО запроса страницы. Таймер (data-time) сервер считает, когда отдаёт страницу, а страница ay.by
+// грузится секунды: «сейчас + таймер» после загрузки опаздывает на эти секунды. При SNIPE_SECONDS=4 ставка уходила
+// уже после конца торгов (ay.by 5042110965, 02.12.2026: «поставлена за 4 с до конца», в истории торгов её нет).
+// readAt + таймер — не позже настоящего конца
 async function openLot(page, url) {
+  const readAt = Date.now();
   const resp = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT });
   await assertNotVerification(page);
   await page.waitForSelector('.b-lot-title__title, .b-lot-control', { timeout: 10000 }).catch(() => {});
   const state = await readLotState(page);
+  state.readAt = readAt;
   state.httpStatus = resp ? resp.status() : 0;
   state.hasLot = await page.evaluate(() => Boolean(document.querySelector('.b-lot-title__title, .b-lot-control, #lot-timer')));
   return state;
@@ -157,4 +164,25 @@ async function placeBid(page, amount, { confirm = true, beforeConfirm = null } =
   return { confirmed: true, value, consent, clickedAt, state, ok: !state.errorText && !/login\.phtml/.test(page.url()) };
 }
 
-module.exports = { parseBidReply, oddAmount, readLotState, openLot, placeBid, fmt, pause, SNIPE_SECONDS, BID_BUTTON, CONFIRM_BUTTON };
+// История торгов лота — то же окно «История торгов» (запрос ?action=rates, открыт без входа): [{ nick, amount, at }],
+// новые сверху. Ставка, которой там нет, площадкой не принята, что бы ни показала страница после «Да, сделать ставку»
+const decodeHtml = (s) => s.replace(/&nbsp;/g, ' ').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+function parseHistory(html) {
+  const out = [];
+  for (const row of String(html || '').split('class="b-history-table__row"').slice(1)) {
+    const nick = (row.match(/b-history-table__link[^>]*>([^<]+)</) || [])[1];
+    if (!nick) continue;
+    const amount = parsePrice((row.match(/cell_price[\s\S]*?b-history-table__inline[^>]*>([^<]+)</) || [])[1]);
+    const at = decodeHtml((row.match(/cell_time[\s\S]*?b-history-table__inline[^>]*>([^<]+)</) || [])[1] || '').replace(/\s+/g, ' ').trim();
+    out.push({ nick: decodeHtml(nick).trim(), amount, at });
+  }
+  return out;
+}
+async function bidHistory(page, url) {
+  const res = await page.request.get(`${url.split(/[?#]/)[0]}?action=rates&type=rates`, { headers: { 'X-Requested-With': 'XMLHttpRequest' }, timeout: 10000 });
+  if (!res.ok()) throw new Error(`история торгов: HTTP ${res.status()}`);
+  return parseHistory(await res.text());
+}
+const countMine = (history, nick) => history.filter((h) => h.nick.toLowerCase() === String(nick).toLowerCase()).length;
+
+module.exports = { parseBidReply, oddAmount, readLotState, openLot, placeBid, parseHistory, bidHistory, countMine, fmt, pause, SNIPE_SECONDS, BID_BUTTON, CONFIRM_BUTTON };

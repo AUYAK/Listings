@@ -133,6 +133,8 @@ async function fetchLot(page, url) {
     out.bidsText = text(bidBtn);
     out.hasBidButton = /Сделать ставку/.test(out.controlText);
     out.hasBuyNow = /Купить сейчас/.test(out.controlText);
+    // кнопка «Купить сейчас» с подтверждением «…покупаю лот за 585,00 бел. руб.» — у аукциона это цена выкупа, а не ставка
+    out.buyNowText = text(document.querySelector('.b-lot-control__main_aside'));
     out.bargain = /Возможен торг/.test(out.controlText);
     out.specs = {};
     const rows = document.querySelectorAll('.b-description__item table tr');
@@ -193,7 +195,9 @@ async function fetchLot(page, url) {
     out.endedAtText = (body.match(/Заверш[её]н\s*(\d{1,2}\s+[а-яё]+(?:\s+\d{4})?\s+в\s+\d{1,2}:\d{2}(?::\d{2})?)/i) || [null, null])[1];
     out.soldText = (body.match(/Лот продан за\s*[\d\s.,]+\s*бел\.?\s*руб\.?[^.]{0,80}/) || [null])[0];
     // «Завершен неудачно» + «Минимальная цена не была преодолена» — ставки были, но продавец лот не отдал
-    out.unsoldText = (body.match(/(?:Лот не продан|Торги завершены без ставок|Лот снят с торгов|Лот отменён|Лот отменен|Заверш[её]н неудачно|Минимальная цена не была преодолена)[^.]{0,60}/) || [null])[0];
+    // «Снят с торгов продавцом 17 декабря в 18:33:12» — продавец снял лот со ставками, это тоже не продажа
+    // (до 2026-12-20 142 таких лота записались проданными без цены)
+    out.unsoldText = (body.match(/(?:Лот не продан|Торги завершены без ставок|(?:Лот снят|Снят) с торгов|Лот отменён|Лот отменен|Заверш[её]н неудачно|Минимальная цена не была преодолена)[^.]{0,60}/) || [null])[0];
     return out;
   });
   return interpretLot(raw, code);
@@ -229,6 +233,7 @@ function interpretLot(raw, code = 200) {
   else if (bids > 0) saleType = 'auction';
   const soldPrice = sold ? parsePrice(raw.soldText.match(/за\s*([\d\s.,]+)/)[1]) : null;
   const price = soldPrice ?? parsePrice(raw.priceText);
+  const buyNowMatch = (raw.buyNowText || '').match(/лот за\s*([\d\s.,]+)/);
   // победитель: ссылка в строке «Лот продан…», запасной вариант — текст «победитель ник»
   const winner = raw.winner || (sold ? ((raw.soldText.match(/победитель\s+([^,]+?)\.?$/) || [null, null])[1] || null) : null);
   const reserve = !raw.reserveText ? null : /не\s+(?:была\s+)?(?:пройдена|преодолена)/.test(raw.reserveText) ? 'not_met' : /пройдена|преодолена/.test(raw.reserveText) ? 'met' : null;
@@ -238,6 +243,7 @@ function interpretLot(raw, code = 200) {
     httpStatus: code,
     title: raw.title,
     price,
+    buyNowPrice: !ended && buyNowMatch ? parsePrice(buyNowMatch[1]) : null,
     bids,
     saleType,
     bargain: raw.bargain,

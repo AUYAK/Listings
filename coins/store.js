@@ -59,7 +59,7 @@ async function lotsWithoutDetails(monitorKey, limit) {
 // Лоты, срок которых прошёл, итог ещё не записан
 async function lotsToFinalize(monitorKey, graceMinutes, limit) {
   const res = await pool.query(
-    `SELECT l.id, l.external_id, l.url, l.title, a.current_price, a.bids, a.sale_type, a.parsed, a.photo_files
+    `SELECT l.id, l.external_id, l.url, l.title, a.current_price, a.bids, a.sale_type, a.parsed, a.photo_files, a.ends_at, a.detail_fetched_at
      FROM listings.coin_lots a JOIN listings.listings l ON l.id = a.listing_id
      WHERE l.monitor_key = $1 AND a.outcome IS NULL AND a.ends_at IS NOT NULL
        AND a.ends_at < NOW() - ($2 || ' minutes')::interval
@@ -79,6 +79,25 @@ async function touchEndsAt(listingId, endsAt, price, bids) {
   );
 }
 
+// Новый раунд, итог прошлого мы не застали: срок вышел, а страница лота снова «идёт» и конец — через дни (ay.by сам
+// перевыставил непроданный лот). Прошлый раунд — в rounds как непроданный, решение и оценка сняты, и лот проверяется
+// под конец нового раунда. Раньше срок просто сдвигался (touchEndsAt), и аукцион, отклонённый один раз, больше не
+// смотрели: 21.12.2026 так «решены» были 1 567 из 5 805 активных аукционов серебра
+async function newRound(listingId, lot) {
+  await pool.query(
+    `UPDATE listings.coin_lots SET
+       rounds = COALESCE(rounds, '[]'::jsonb) || jsonb_build_array(jsonb_build_object(
+         'ended_at', ends_at, 'outcome', 'unsold', 'final_price', NULL, 'final_bids', bids,
+         'last_price', current_price, 'bids', bids, 'start_price', start_price, 'reserve', reserve, 'status', 'перевыставлен автоматически')),
+       notified_at = NULL, assessed_at = NULL, quiet_checked_at = NULL,
+       ends_at = $2, current_price = COALESCE($3, current_price),
+       start_price = CASE WHEN COALESCE($4, 0) = 0 THEN COALESCE($3, start_price) ELSE start_price END,
+       bids = COALESCE($4, 0), reserve = $5, price_seen_at = NOW(), checked_at = NOW()
+     WHERE listing_id = $1 AND outcome IS NULL`,
+    [listingId, lot.endsAt, lot.price ?? null, lot.bids ?? null, lot.reserve ?? null]
+  );
+}
+
 // Аукционы, которые закончатся в ближайшие minutes минут и цену которых не читали staleMinutes минут:
 // страница лота после окончания торгов отдаёт 404, поэтому последнюю ставку снимаем заранее.
 async function lotsClosingWithin(monitorKey, minutes, staleMinutes, limit) {
@@ -95,8 +114,45 @@ async function lotsClosingWithin(monitorKey, minutes, staleMinutes, limit) {
   return res.rows;
 }
 
+// Вид монеты по фото (coins/look.js): ответ модели, цена по виду, цена лота и ориентир на момент оценки
+async function saveLook(listingId, look) {
+  await pool.query('UPDATE listings.coin_lots SET look = $2, look_at = now() WHERE listing_id = $1', [listingId, JSON.stringify(look)]);
+}
+
 async function savePhotoFiles(listingId, files) {
   await pool.query('UPDATE listings.coin_lots SET photo_files = $2 WHERE listing_id = $1', [listingId, JSON.stringify(files || [])]);
+}
+
+// Архив фото: проданные лоты ay.by, чьи снимки ещё живы (страница и фото удаляются ~через 60 дней), а на диске их
+// нет ни у одного монитора — «купить сейчас», лоты без ставок под конец, медь СССР. Самые старые первыми: им
+// осталось меньше всего. skipMonitors — мониторы с photos: false; копии, наборы и «не монета» не нужны.
+async function photosToArchive(limit, skipMonitors = [], skipIds = []) {
+  const res = await pool.query(
+    `SELECT * FROM (
+       SELECT DISTINCT ON (l.external_id) l.external_id, a.photos, COALESCE(a.ended_at, a.ends_at) AS ended_at
+       FROM listings.coin_lots a JOIN listings.listings l ON l.id = a.listing_id
+       WHERE a.source = 'ayby' AND a.outcome = 'sold' AND NOT (l.monitor_key = ANY($2::text[]))
+         AND NOT (l.external_id = ANY($3::text[]))
+         AND jsonb_array_length(COALESCE(a.photos, '[]'::jsonb)) > 0
+         AND COALESCE(a.ended_at, a.ends_at) > NOW() - interval '58 days'
+         AND NOT (COALESCE(a.parsed->'flags', '[]'::jsonb) ?| array['не монета', 'копия', 'несколько монет'])
+         AND NOT EXISTS (SELECT 1 FROM listings.coin_lots b JOIN listings.listings lb ON lb.id = b.listing_id
+                         WHERE lb.external_id = l.external_id AND b.source = 'ayby' AND jsonb_array_length(COALESCE(b.photo_files, '[]'::jsonb)) > 0)
+       ORDER BY l.external_id) t
+     ORDER BY ended_at ASC
+     LIMIT $1`,
+    [limit, skipMonitors, skipIds]
+  );
+  return res.rows;
+}
+
+// Файлы фото — всем записям лота (его могут вести несколько мониторов)
+async function savePhotoFilesFor(externalId, files) {
+  await pool.query(
+    `UPDATE listings.coin_lots a SET photo_files = $2 FROM listings.listings l
+     WHERE l.id = a.listing_id AND l.external_id = $1 AND a.source = 'ayby'`,
+    [String(externalId), JSON.stringify(files || [])]
+  );
 }
 
 // external_id проданных лотов с фото — их снимки при чистке папки удаляются последними
@@ -136,11 +192,17 @@ async function markNotified(listingId) {
   await pool.query('UPDATE listings.coin_lots SET notified_at = NOW() WHERE listing_id = $1', [listingId]);
 }
 
+// Решение по лоту уже принято (карточка ушла или лот закрыт); перевыставление (relistLot) это снимает
+async function isDecided(listingId) {
+  const res = await pool.query('SELECT notified_at IS NOT NULL AS decided FROM listings.coin_lots WHERE listing_id = $1', [listingId]);
+  return Boolean(res.rows[0] && res.rows[0].decided);
+}
+
 // Аукционы, у которых до конца осталось не больше hours часов, уведомление ещё не уходило; плюс те, что попали
 // в окно тихих лотов (≤ quietHours) и ещё не проверялись на «тихий лот» — их проверяем один раз
 async function lotsClosingSoon(monitorKey, hours, quietHours, limit) {
   const res = await pool.query(
-    `SELECT l.id, l.external_id, l.url, l.title, a.section, a.ends_at, a.sale_type
+    `SELECT l.id, l.external_id, l.url, l.title, a.section, a.ends_at, a.sale_type, a.category_path, a.current_price, a.bids, a.reserve, a.specs, a.description, a.photo_files
      FROM listings.coin_lots a JOIN listings.listings l ON l.id = a.listing_id
      WHERE l.monitor_key = $1 AND a.outcome IS NULL AND a.notified_at IS NULL
        AND a.sale_type IN ('auction', 'auction_buynow') AND a.detail_fetched_at IS NOT NULL
@@ -261,9 +323,11 @@ async function winnersToRefresh(limit, maxAgeDays = 30) {
 async function historyUsers(limit, maxAgeDays = 30) {
   const res = await pool.query(
     `SELECT t.id FROM (
-       SELECT id, count(*) AS deals FROM (
-         SELECT winner_id AS id FROM listings.coin_lots WHERE winner_id IS NOT NULL
-         UNION ALL SELECT seller_id FROM listings.coin_lots WHERE seller_id IS NOT NULL AND outcome = 'sold') x
+       -- покупатели и продавцы проданных лотов (вес 2) и все, кто выставлял монеты (вес 1): к 19.11.2026 первые
+       -- кончились, а у продавцов идущих и непроданных лотов в отзывах — их продажи за ~60 дней
+       SELECT id, sum(w) AS deals FROM (
+         SELECT winner_id AS id, 2 AS w FROM listings.coin_lots WHERE winner_id IS NOT NULL
+         UNION ALL SELECT seller_id, CASE WHEN outcome = 'sold' THEN 2 ELSE 1 END FROM listings.coin_lots WHERE seller_id IS NOT NULL AND source = 'ayby') x
        GROUP BY id) t
      LEFT JOIN listings.ayby_users u ON u.user_id = t.id
      WHERE u.history_at IS NULL OR u.history_at < NOW() - ($2 || ' days')::interval
@@ -346,6 +410,33 @@ async function saveContent(listingId, rec, source = 'none') {
   );
 }
 
+// Проданные лоты, прочитанные до того, как ayby.js стал сохранять уточнения под характеристиками («MS67» под
+// «Состояние» — слаб): по одному на номер лота, свежие продажи первыми
+async function soldWithoutNotes(readBefore, days, limit) {
+  const res = await pool.query(
+    `SELECT external_id, url FROM (
+       SELECT DISTINCT ON (l.external_id) l.external_id, l.url, a.ended_at
+       FROM listings.coin_lots a JOIN listings.listings l ON l.id = a.listing_id
+       WHERE l.monitor_key LIKE 'coins-%' AND l.monitor_key <> 'coins-kufar' AND a.outcome = 'sold'
+         AND a.ended_at > NOW() - ($2 || ' days')::interval AND a.detail_fetched_at < $1
+         AND a.parsed->>'metal' IN ('silver', 'gold')
+       ORDER BY l.external_id, a.ended_at DESC) t
+     ORDER BY ended_at DESC LIMIT $3`,
+    [readBefore, String(days), limit]
+  );
+  return res.rows;
+}
+
+// Уточнения дописываются к характеристикам всех строк лота (разные мониторы), разбор — заново; specs = null — страница
+// пропала, лот больше не берётся
+async function saveNotes(externalId, specs, parsed) {
+  await pool.query(
+    `UPDATE listings.coin_lots a SET specs = COALESCE(a.specs, '{}'::jsonb) || $2::jsonb, parsed = COALESCE($3::jsonb, a.parsed), detail_fetched_at = NOW()
+     FROM listings.listings l WHERE l.id = a.listing_id AND l.external_id = $1 AND l.monitor_key LIKE 'coins-%' AND l.monitor_key <> 'coins-kufar'`,
+    [String(externalId), JSON.stringify(specs || {}), parsed ? JSON.stringify(parsed) : null]
+  );
+}
+
 async function historyDone(externalId, result) {
   await pool.query('UPDATE listings.coin_history_queue SET done_at = NOW(), result = $2 WHERE external_id = $1', [String(externalId), result]);
 }
@@ -381,7 +472,8 @@ async function getCoinRows(monitorKey = null) {
     `SELECT l.id, l.external_id, l.monitor_key, l.title, l.first_seen, l.last_seen, l.status,
             a.source, a.sale_type, a.grade, a.condition_code, a.current_price, a.start_price, a.bids, a.bargain,
             a.ends_at, a.ended_at, a.outcome, a.final_price, a.final_bids, a.parsed, a.category_path,
-            l.url, (to_jsonb(a)->>'fine_g')::numeric AS fine_g -- fine_g — миграция 018; без неё просто NULL
+            l.url, (to_jsonb(a)->>'fine_g')::numeric AS fine_g, -- fine_g — миграция 018; без неё просто NULL
+            jsonb_array_length(COALESCE(a.photo_files, '[]'::jsonb)) > 0 AS has_photos -- фото в архиве (📷 у похожей продажи)
      FROM listings.listings l JOIN listings.coin_lots a ON a.listing_id = l.id
      WHERE ($1::text IS NULL OR l.monitor_key = $1)`,
     [monitorKey]
@@ -395,6 +487,7 @@ const CATALOG_FACTOR = parseFloat(process.env.COINS_CATALOG_FACTOR || '1'); // �
 
 function catalogKeys(parsed) {
   if (parsed.denomKop == null || !parsed.year || parsed.year > 1991) return []; // архивы — только Империя и СССР
+  if (parsed.commem) return []; // коронационный рубль 1896 — не цена обычного рубля 1896 (ключ архива — номинал и год)
   const keys = [];
   if (parsed.mintmaster) keys.push(`${parsed.denomKop}|${parsed.year}|${parsed.mintmaster}`);
   keys.push(`${parsed.denomKop}|${parsed.year}`);
@@ -540,7 +633,7 @@ async function lotByMessage(chatId, msgId) {
 // Лот ay.by по номеру (ставка по ссылке). Лот могут вести несколько мониторов — берём тот, на который уже есть
 // заявка (чтобы не завести вторую на тот же лот), иначе разобранный, иначе последний проверенный.
 const LOT_COLUMNS = `l.id, l.external_id, l.url, l.title, l.monitor_key, a.sale_type, a.ends_at, a.current_price, a.bids, a.outcome, a.source,
-       a.parsed, a.photos`;
+       a.parsed, a.photos, a.grade, a.ended_at, a.final_price, a.final_bids, a.winner, a.look_at`;
 async function lotByExternalId(externalId) {
   const res = await pool.query(
     `SELECT ${LOT_COLUMNS}
@@ -639,14 +732,17 @@ async function bidsDue(minutes) {
 }
 
 // Активные заявки чата (для /bids): ждут, в работе, поставлены — и не поставленные, у которых торги ещё идут
-// (их можно перезапустить тем же сообщением со ссылкой и числом)
+// (их можно перезапустить тем же сообщением со ссылкой и числом). Не поставленная в прошлом раунде — не в счёт:
+// ay.by перевыставляет непроданный лот под тем же номером, и /bids перезапускал старые заявки на новые торги
+// (25.11: крюгерранд до 175 и 50 центов 1952 до 71 — обе перебиты ещё в прошлом раунде, у продавцов резерв выше)
 async function openBids(chatId) {
   const res = await pool.query(
     `SELECT b.*, l.external_id, l.url, l.title, a.ends_at, a.current_price, a.bids
      FROM listings.coin_bids b
      JOIN listings.listings l ON l.id = b.listing_id
      JOIN listings.coin_lots a ON a.listing_id = b.listing_id
-     WHERE b.chat_id = $1 AND (b.status IN ('pending', 'running', 'placed') OR (b.status = 'failed' AND a.ends_at > NOW()))
+     WHERE b.chat_id = $1 AND (b.status IN ('pending', 'running', 'placed') OR (b.status = 'failed' AND a.ends_at > NOW()
+       AND b.updated_at > COALESCE((a.rounds->-1->>'ended_at')::timestamptz + interval '30 minutes', '-infinity'::timestamptz)))
      ORDER BY a.ends_at ASC NULLS LAST`,
     [String(chatId)]
   );
@@ -654,24 +750,26 @@ async function openBids(chatId) {
 }
 
 // Завершённые заявки чата за days дней (для /bids): выиграно, проиграно, не поставлено, отменено
-async function recentBids(chatId, days = 7) {
+// Итоги заявок по торгам, закончившимся за последние hours часов (отменённые заявки на ещё идущие торги — не итог)
+async function recentBids(chatId, hours = 24) {
   const res = await pool.query(
     `SELECT b.*, l.external_id, l.url, l.title, a.ends_at, a.final_price, a.winner, a.outcome
      FROM listings.coin_bids b
      JOIN listings.listings l ON l.id = b.listing_id
      JOIN listings.coin_lots a ON a.listing_id = b.listing_id
-     WHERE b.chat_id = $1 AND b.status IN ('won', 'lost', 'failed', 'cancelled') AND NOT (b.status = 'failed' AND a.ends_at > NOW())
-       AND b.updated_at > NOW() - ($2 || ' days')::interval
+     WHERE b.chat_id = $1 AND b.status IN ('won', 'lost', 'failed', 'cancelled')
+       AND COALESCE(a.ends_at, b.updated_at) <= NOW()
+       AND COALESCE(a.ends_at, b.updated_at) > NOW() - ($2 || ' hours')::interval
      ORDER BY COALESCE(a.ends_at, b.updated_at) DESC`,
-    [String(chatId), String(days)]
+    [String(chatId), String(hours)]
   );
   return res.rows;
 }
 
 module.exports = {
-  lotByMessage, lotByExternalId, saveManualLot, reviveLot, endedLots, relistLot, lotRounds, setBid, cancelBid, getBid, updateBid, bidsDue, openBids, recentBids,
-  upsertCard, saveLotDetails, recordOutcome, touchEndsAt, lotsToAssess, markNotified, markQuietChecked, lotsClosingSoon, lotsWithoutDetails, lotsToFinalize,
-  lotsClosingWithin, savePhotoFiles, photoKeepIds, clearPhotoFiles, knownOwners, notifiedElsewhere, upsertUser, winnersToRefresh,
+  lotByMessage, lotByExternalId, saveManualLot, reviveLot, endedLots, relistLot, newRound, lotRounds, setBid, cancelBid, getBid, updateBid, bidsDue, openBids, recentBids,
+  upsertCard, saveLotDetails, recordOutcome, touchEndsAt, lotsToAssess, markNotified, isDecided, markQuietChecked, lotsClosingSoon, lotsWithoutDetails, lotsToFinalize,
+  lotsClosingWithin, saveLook, savePhotoFiles, photosToArchive, savePhotoFilesFor, photoKeepIds, clearPhotoFiles, knownOwners, notifiedElsewhere, upsertUser, winnersToRefresh,
   getLot, getCoinRows, upsertKufarLot, saveEstimate, historyUsers, markHistoryRead, queueHistory, historyPending, historyQueue, historyDone, markHistoryLot, lotsWithoutContent, lotsForContentLookup, saveContent,
-  getCatalog, getCatalogs, catalogKeys, upsertCoinType, upsertSales, rebuildCatalogFromSales, renormalizeSales, CATALOG_FACTOR,
+  soldWithoutNotes, saveNotes, getCatalog, getCatalogs, catalogKeys, upsertCoinType, upsertSales, rebuildCatalogFromSales, renormalizeSales, CATALOG_FACTOR,
 };

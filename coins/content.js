@@ -8,11 +8,16 @@
 const { pool } = require('../store');
 const numista = require('./numista');
 const vision = require('./vision');
-const { fineContent, purityBasis } = require('./metal');
+const { fineContent, purityBasis, basisPurity } = require('./metal');
 
 const LOOKUP = process.env.COINS_CONTENT_LOOKUP !== '0';
 const MODEL_PER_DAY = parseInt(process.env.COINS_CONTENT_MODEL_PER_DAY || '100', 10); // предел запросов к модели в сутки
-const MISS_TTL_DAYS = 30; // «не нашли» — спросить снова через месяц (мог появиться тип в Numista)
+const MISS_TTL_DAYS = 180; // «не нашли» — спросить снова через полгода: модель ответит то же, тип в Numista появляется редко
+// Модель спрашиваем только о монетах с годом от 1800. О чеканке до 1800 и о лотах без года она отвечала «не знаю»
+// в 96% случаев (412 вопросов из 730 за 16–21.12.2026, ответов 17, карточек по ним ни одной), а вес металла там цену
+// не решает: полугрош, денарий, солид. Наша база и Numista работают для всех.
+const MODEL_FROM_YEAR = 1800;
+const modelWorthAsking = (parsed) => Boolean(parsed && parsed.year >= MODEL_FROM_YEAR);
 const memo = new Map();   // ключ → { at, content } — чтобы не ходить в базу на каждый лот
 const MEMO_MS = 3600e3;
 let modelDay = '', modelCalls = 0;
@@ -29,12 +34,22 @@ function cacheKey(parsed, title) {
   return norm ? `content|${parsed.metal}|${norm}` : null;
 }
 
-async function fromCache(key) {
-  const res = await pool.query(`SELECT raw, fetched_at FROM listings.coin_catalog WHERE type_key = $1 AND source = 'content'`, [key]);
+// Ответ кэша общий на страну, номинал и год, а модель назвала в нём монету того лота, о котором спрашивали: у талера
+// Ганновера 1866 карточка писала «Пруссия, Победа в войне». Другому лоту — только вес и проба, без чужого названия
+function forTitle(content, fromTitle, title, parsed) {
+  if (!content || !/^по модели:/.test(content.basis || '') || fromTitle === String(title || '').slice(0, 300)) return content;
+  const m = content.basis.match(/[\d,.]+ г × проба \d+(?: \(билон\))?/);
+  return { ...content, basis: `по модели, вес другого лота «${parsed.denomination || 'тот же номинал'} ${parsed.year || ''}»${m ? `: ${m[0]}` : ''} — проверьте вес` };
+}
+
+async function fromCache(key, title, parsed) {
+  const res = await pool.query(`SELECT title, raw, fetched_at FROM listings.coin_catalog WHERE type_key = $1 AND source = 'content'`, [key]);
   const r = res.rows[0];
   if (!r || !r.raw) return undefined;
+  // вес Numista от монеты другой страны (до 27.12.2026 страну не сверяли): спросим заново
+  if (/^по Numista/.test(r.raw.basis || '') && !numista.sameIssuer(parsed.world && parsed.world.country, r.raw.basis.replace(/^по Numista:\s*/, ''))) return undefined;
   if (r.raw.none && Date.now() - new Date(r.fetched_at).getTime() > MISS_TTL_DAYS * 86400e3) return undefined;
-  return r.raw.none ? null : { fineGrams: Number(r.raw.fineGrams), basis: r.raw.basis };
+  return r.raw.none ? null : forTitle({ fineGrams: Number(r.raw.fineGrams), basis: r.raw.basis }, r.title, title, parsed);
 }
 
 async function saveCache(key, title, content, extra = {}) {
@@ -75,12 +90,41 @@ async function fromModel(parsed, title, description) {
   const a = r.result;
   console.log(`  [Вес] модель: «${title.slice(0, 70)}» → ${a.known ? `${a.fine_g} г (${a.weight_g} г × ${a.purity}, ${a.confidence})` : 'не знает'} · ${a.note.slice(0, 80)} · ≈ $${r.costUsd != null ? r.costUsd.toFixed(4) : '?'}`);
   if (!a.known || a.confidence === 'low' || a.metal !== parsed.metal) return null;
+  // проба по модели против пробы в лоте — до расчёта: без веса монеты в ответе её нет в пояснении для fitsGross
+  if (parsed.statedPurity && a.purity > 0 && Math.abs(a.purity - parsed.statedPurity) / parsed.statedPurity > 0.15) {
+    console.log(`  [Вес] модель: проба ${a.purity}, в лоте ${parsed.statedPurity} — ответ не берём`);
+    return null;
+  }
   const fine = a.fine_g > 0 ? a.fine_g : a.weight_g * a.purity;
   if (!(fine >= 0.3 && fine <= 1100)) return null;
   // вес × проба должны сходиться с чистым весом — иначе ответ невнятный
   if (a.weight_g > 0 && a.purity > 0 && Math.abs(a.weight_g * a.purity - fine) / fine > 0.05) return null;
+  // вес монеты в поле лота («Вес монеты: 13 г») сильно другой — модель узнала не ту монету серии
+  // (10 евро «Гарри Поттер» 2021: модель 22,2 г × 900, в лоте 13 г, на деле 17 г × 333)
+  if (parsed.statedGross > 0 && a.weight_g > 0 && Math.abs(a.weight_g - parsed.statedGross) / parsed.statedGross > 0.2) {
+    console.log(`  [Вес] модель: ${a.weight_g} г, в лоте ${parsed.statedGross} г — не сходится, ответ не берём`);
+    return null;
+  }
   const how = a.weight_g > 0 && a.purity > 0 ? `, ${purityBasis(a.weight_g, a.purity)}` : '';
   return { fineGrams: Math.round(fine * 100) / 100, basis: `по модели: ${a.coin}${how} — проверьте вес`, guess: true };
+}
+
+// Ответ источника должен сходиться с лотом, иначе это другая монета (и из кэша тоже не берём):
+// проба в пояснении не дальше 15% от пробы, написанной продавцом («1 песо 1960 серебро проба 100», модель — проба 1000);
+// чистого металла не больше веса монеты × пробу («500 форинтов 1984 - 28 г серебро», а в базе 31,1 г)
+function fitsGross(parsed, content, source) {
+  if (!content) return true;
+  const sp = parsed.statedPurity;
+  const cp = basisPurity(content.basis);
+  if (sp && cp && Math.abs(cp - sp) / sp > 0.15) {
+    console.log(`  [Вес] ${source}: проба ${Math.round(cp * 1000)}, в лоте ${Math.round(sp * 1000)} — не берём`);
+    return false;
+  }
+  if (!(parsed.statedGross > 0)) return true;
+  const max = parsed.statedGross * (sp || 1);
+  if (content.fineGrams <= max * 1.01) return true;
+  console.log(`  [Вес] ${source}: ${content.fineGrams} г чистого больше, чем ${parsed.statedGross} г${sp ? ` × проба ${Math.round(sp * 1000)}` : ' (вес монеты)'} — не берём`);
+  return false;
 }
 
 // { fineGrams, basis } или null. Ошибки источников не роняют оценку: шаг пропускается.
@@ -89,24 +133,27 @@ async function resolveContent(parsed, title, description = '') {
   const key = cacheKey(parsed, title);
   if (!key) return null;
   const m = memo.get(key);
-  if (m && Date.now() - m.at < MEMO_MS) return m.content;
-  const remember = (content) => { memo.set(key, { at: Date.now(), content }); return content; };
+  if (m && Date.now() - m.at < MEMO_MS && fitsGross(parsed, m.content, 'память')) return forTitle(m.content, m.title, title, parsed);
+  const remember = (content) => { memo.set(key, { at: Date.now(), content, title: String(title).slice(0, 300) }); return content; };
 
-  const cached = await fromCache(key).catch(() => undefined);
-  if (cached !== undefined) return remember(cached);
+  const cached = await fromCache(key, title, parsed).catch(() => undefined);
+  if (cached !== undefined && fitsGross(parsed, cached, 'кэш')) return remember(cached);
 
   const base = await fromOurBase(parsed).catch((err) => { console.warn(`  [Вес] база: ${err.message}`); return null; });
-  if (base) { await saveCache(key, title, base, { via: 'base' }).catch(() => {}); return remember(base); }
+  if (base && fitsGross(parsed, base, 'база')) { await saveCache(key, title, base, { via: 'base' }).catch(() => {}); return remember(base); }
   if (!LOOKUP) return remember(null);
 
-  const nm = await numista.contentFor(parsed).catch((err) => { console.warn(`  [Вес] Numista: ${err.message}`); return undefined; });
+  let nm = await numista.contentFor(parsed).catch((err) => { console.warn(`  [Вес] Numista: ${err.message}`); return undefined; });
+  if (nm && !fitsGross(parsed, nm, 'Numista')) nm = null;
   if (nm) { await saveCache(key, title, nm, { via: 'numista' }).catch(() => {}); return remember(nm); }
 
-  const ai = await fromModel(parsed, title, description).catch((err) => { console.warn(`  [Вес] модель: ${err.message}`); return undefined; });
+  const ask = modelWorthAsking(parsed);
+  const ai = !ask ? null : await fromModel(parsed, title, description).then((r) => (r && !fitsGross(parsed, r, 'модель') ? null : r))
+    .catch((err) => { console.warn(`  [Вес] модель: ${err.message}`); return undefined; });
   if (ai) { await saveCache(key, title, ai, { via: 'model' }).catch(() => {}); return remember(ai); }
   if (ai === undefined || nm === undefined) return null; // сбой или предел — спросим в следующий раз, не кэшируем
-  await saveCache(key, title, null, { via: 'none' }).catch(() => {});
+  await saveCache(key, title, null, { via: ask ? 'none' : 'skip' }).catch(() => {}); // skip — модель не спрашивали
   return remember(null);
 }
 
-module.exports = { resolveContent, needsLookup, cacheKey };
+module.exports = { resolveContent, needsLookup, modelWorthAsking, cacheKey, fitsGross, forTitle };

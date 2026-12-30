@@ -25,7 +25,7 @@ function reasonFor(a) {
   const flags = p.flags || [];
   const slab = p.slab || null;
   if (!(p.isPrecious || p.isSilver || p.isGold)) return 'не серебро и не золото';
-  const blocker = notifyBlocker({ ...p, flags }, a.sale_type);
+  const blocker = notifyBlocker({ ...p, flags }, a.sale_type, a.category_path);
   if (blocker) return blocker;
   if (!a.detail_fetched_at) return 'страница лота не дочитана (только карточка списка)';
   if (slab && slab.details) return 'слаб details (чистка или повреждения)';

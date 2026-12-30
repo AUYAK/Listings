@@ -5,6 +5,7 @@ const store = require('./store');
 const MONITORS = require('./config').MONITORS.filter((m) => !m.source || m.source === 'kufar');
 const { parseCoin, notifyBlocker } = require('./coins/parse');
 const cstore = require('./coins/store');
+const stock = require('./coins/stock');
 const cmarket = require('./coins/market');
 const { assessCoin } = require('./coins/assess');
 const tg = require('./telegram');
@@ -75,6 +76,8 @@ async function assessCoinListing(listingId, listing) {
   let parsed = parseCoin({ title: listing.title, sectionPath: null, description: text });
   const price = extractPriceFromStr(listing.price, 'р.');
   await cstore.upsertKufarLot(listingId, parsed, price).catch((err) => console.warn(`  [Coins] save failed: ${err.message}`));
+  // своё объявление из «Моих монет» (выставлено ботом) — не карточка (20.11.2026: «Обновление» своей Канады 1972)
+  if (await stock.ownKufarAd(listing.id, listing.title).catch(() => null)) return { notify: false, reason: 'своё объявление («Мои монеты»)' };
   const blocker = coinListingBlocker(parsed, listing.title);
   if (blocker) return { notify: false, reason: blocker };
   let photoLine = null;
@@ -94,7 +97,7 @@ async function assessCoinListing(listingId, listing) {
   const gradeLine = parsed.grade ? `🏷 Состояние (из заголовка): ${parsed.grade}` : parsed.slab ? null : `🏷 Состояние не указано — ориентир по ${ASSUMED_GRADE} (нижняя оценка), смотрите фото`;
   const lines = [photoLine, `🔎 ${coinLine}`, gradeLine, ...cmarket.formatEstimateLines(est)].filter(Boolean);
   if (!est.isBargain) return { notify: false, reason: est.deviationPct == null ? 'нет ориентира' : `${est.deviationPct}% к ${est.referenceSource}`, lines };
-  return { notify: true, lines };
+  return { notify: true, lines, keyboard: cmarket.bandKeyboard(est) };
 }
 
 const INTERVAL_MS = parseInt(process.env.CHECK_INTERVAL_MS || '60000', 10);
@@ -171,9 +174,10 @@ async function notify(listing, monitor, isUpdate = false, prev = null, listingId
     `<a href="${listingUrl}">Открыть объявление</a>`;
 
   for (const chatId of targets) {
-    const sentMsgId = await tg.sendCard(chatId, caption, listing.photos || []);
+    const also = []; // id первого фото, если текст ушёл отдельным сообщением
+    const sentMsgId = await tg.sendCard(chatId, caption, listing.photos || [], listing.keyboard || null, also);
     if (listingId && sentMsgId) {
-      await store.saveNotification(listingId, chatId, sentMsgId).catch(() => {});
+      for (const id of [sentMsgId, ...also]) await store.saveNotification(listingId, chatId, id).catch(() => {});
     }
   }
 }
@@ -294,6 +298,7 @@ async function checkMonitor(monitor, isFirstRun) {
             continue;
           }
           listing.extraLines = verdict.lines;
+          listing.keyboard = verdict.keyboard;
         }
         await withItem(listing);
         await notify(listing, monitor, false, null, listingId);
@@ -308,6 +313,7 @@ async function checkMonitor(monitor, isFirstRun) {
               continue;
             }
             listing.extraLines = verdict.lines;
+            listing.keyboard = verdict.keyboard;
           }
           await notify(listing, monitor, true, prev, listingId);
           console.log(`  [${monitor.name}] UPDATED: [${listing.id}] ${listing.title}`);
